@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>ALI PRO</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#06070a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="ALI PRO">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="bg"><div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div></div>
+
+<header class="topbar glass">
+  <div class="logo"><div class="mark">A</div><span><span>ALI</span> <b>PRO</b></span></div>
+  <div class="search">
+    <span class="ic" data-icon="search"></span>
+    <input id="search" placeholder="Поиск по ALI PRO" autocomplete="off">
+    <div class="search-results glass" id="search-results"></div>
+  </div>
+  <div class="top-actions">
+    <div class="conn" id="conn" title="Соединение"><i></i><span>офлайн</span></div>
+    <button class="icon-btn" data-act="theme" title="Тема" aria-label="Сменить тему"><span data-icon="moon"></span></button>
+    <button class="icon-btn" data-act="notifications" title="Уведомления" aria-label="Уведомления"><span data-icon="bell"></span><span class="badge hidden" id="notif-badge">0</span></button>
+    <div class="ava" id="me-ava" data-act="profile-menu" title="Меню профиля" role="button" tabindex="0">?</div>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="nav glass" id="nav"></aside>
+  <main id="view"></main>
+  <aside class="right" id="right"></aside>
+</div>
+
+<div id="modal-root"></div>
+<div id="toast"><div class="glass"></div></div>
+
+<input type="file" id="file-input" class="hidden">
+<input type="file" id="photo-input" class="hidden" accept="image/*">
+
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

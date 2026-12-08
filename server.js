@@ -1,0 +1,312 @@
+﻿const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { WebSocketServer } = require('ws');
+
+const ROOT = path.join(__dirname, 'public');
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
+const PORT = process.env.PORT || 8000;
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.mp3': 'audio/mpeg',
+  '.mp4': 'video/mp4'
+};
+
+const state = {
+  messages: { general: [] },
+  users: {}
+};
+
+try {
+  if (fs.existsSync(DATA_FILE)) {
+    const saved = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    if (saved && saved.messages) state.messages = saved.messages;
+    if (saved && saved.users) state.users = saved.users;
+  }
+} catch (e) {
+  console.log('data load failed', e.message);
+}
+
+let saveTimer = null;
+function save() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try {
+      fs.writeFileSync(DATA_FILE, JSON.stringify({ messages: state.messages, users: state.users }));
+    } catch (e) {
+      console.log('save failed', e.message);
+    }
+  }, 400);
+}
+
+const server = http.createServer((req, res) => {
+  let urlPath;
+  try { urlPath = decodeURIComponent(new URL(req.url, 'http://x').pathname); }
+  catch { urlPath = '/'; }
+
+  if (urlPath === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true, users: Object.keys(state.users).length, messages: countMessages() }));
+  }
+
+  if (urlPath === '/') urlPath = '/index.html';
+  const filePath = path.join(ROOT, urlPath);
+  if (!filePath.startsWith(ROOT)) { res.writeHead(403); return res.end('forbidden'); }
+
+  fs.readFile(filePath, (err, data) => {
+    if (err) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('not found');
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Cache-Control': 'no-cache',
+      'Access-Control-Allow-Origin': '*'
+    });
+    res.end(data);
+  });
+});
+
+const wss = new WebSocketServer({ server, path: '/ws' });
+
+const sockets = new Map(); // ws -> user
+const COLORS = ['#3d7dd6', '#2f6b63', '#8a5a68', '#7a6248', '#5d5478', '#4a5a78', '#3f6b57'];
+
+function countMessages() {
+  return Object.values(state.messages).reduce((n, arr) => n + arr.length, 0);
+}
+function dialogKey(a, b) {
+  return 'dm:' + [a, b].sort().join(':');
+}
+function send(ws, obj) {
+  if (ws.readyState === 1) {
+    try { ws.send(JSON.stringify(obj)); } catch {}
+  }
+}
+function broadcast(obj, except) {
+  for (const ws of sockets.keys()) {
+    if (ws !== except) send(ws, obj);
+  }
+}
+function presence() {
+  const list = [];
+  const seen = new Set();
+  for (const u of sockets.values()) {
+    if (!seen.has(u.id)) {
+      seen.add(u.id);
+      list.push({ id: u.id, name: u.name, initials: u.initials, color: u.color, online: true });
+    }
+  }
+  // offline users that have profiles saved
+  for (const id of Object.keys(state.users)) {
+    if (!seen.has(id)) {
+      const u = state.users[id];
+      list.push({ id, name: u.name, initials: u.initials, color: u.color, online: false });
+    }
+  }
+  return list;
+}
+function pushPresence() {
+  broadcast({ type: 'presence', users: presence() });
+}
+function dmMessagesFor(userId) {
+  const out = {};
+  for (const key of Object.keys(state.messages)) {
+    if (key === 'general' || key.includes(userId)) out[key] = state.messages[key];
+  }
+  return out;
+}
+
+wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+
+  ws.on('message', (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw.toString()); } catch { return; }
+    if (!msg || typeof msg.type !== 'string') return;
+
+    if (msg.type === 'hello') {
+      const id = String(msg.id || '').slice(0, 64) || crypto.randomUUID();
+      const name = String(msg.name || 'Р“РѕСЃС‚СЊ').slice(0, 40);
+      const initials = String(msg.initials || name.slice(0, 2)).slice(0, 3).toUpperCase();
+      const color = /^#[0-9a-f]{6}$/i.test(msg.color || '') ? msg.color : COLORS[Math.floor(Math.random() * COLORS.length)];
+      const user = { id, name, initials, color };
+      sockets.set(ws, user);
+      state.users[id] = { name, initials, color, lastSeen: Date.now() };
+      save();
+
+      send(ws, {
+        type: 'init',
+        you: user,
+        users: presence(),
+        messages: dmMessagesFor(id)
+      });
+      pushPresence();
+      broadcast({ type: 'system', text: name + ' РїРѕРґРєР»СЋС‡РёР»СЃСЏ', userId: id }, ws);
+      return;
+    }
+
+    const user = sockets.get(ws);
+    if (!user) return;
+
+    if (msg.type === 'profile') {
+      user.name = String(msg.name || user.name).slice(0, 40);
+      user.initials = String(msg.initials || user.initials).slice(0, 3).toUpperCase();
+      if (/^#[0-9a-f]{6}$/i.test(msg.color || '')) user.color = msg.color;
+      state.users[user.id] = { name: user.name, initials: user.initials, color: user.color, lastSeen: Date.now() };
+      save();
+      pushPresence();
+      send(ws, { type: 'you', you: { ...user } });
+      return;
+    }
+
+    if (msg.type === 'msg') {
+      const text = String(msg.text || '').slice(0, 4000);
+      const to = msg.to === 'general' ? 'general' : String(msg.to || '').slice(0, 64);
+      if (!to || (!text && !msg.file)) return;
+      const key = to === 'general' ? 'general' : dialogKey(user.id, to);
+      const message = {
+        id: crypto.randomUUID(),
+        from: user.id,
+        fromName: user.name,
+        fromInitials: user.initials,
+        fromColor: user.color,
+        to,
+        text,
+        kind: msg.kind === 'audio' ? 'audio' : msg.kind === 'file' ? 'file' : 'text',
+        file: msg.file && msg.file.data ? {
+          name: String(msg.file.name || 'file').slice(0, 120),
+          mime: String(msg.file.mime || '').slice(0, 80),
+          data: String(msg.file.data).slice(0, 2_500_000)
+        } : null,
+        replyTo: msg.replyTo || null,
+        reactions: {},
+        ts: Date.now()
+      };
+      if (!state.messages[key]) state.messages[key] = [];
+      state.messages[key].push(message);
+      if (state.messages[key].length > 500) state.messages[key] = state.messages[key].slice(-500);
+      save();
+
+      send(ws, { type: 'ack', tempId: msg.tempId, message, key });
+
+      if (to === 'general') {
+        broadcast({ type: 'msg', key, message }, ws);
+      } else {
+        // deliver to peer and to the sender's other tabs
+        for (const [peerWs, peer] of sockets.entries()) {
+          if (peer.id === to) send(peerWs, { type: 'msg', key, message });
+        }
+        for (const [peerWs, peer] of sockets.entries()) {
+          if (peer.id === user.id && peerWs !== ws) send(peerWs, { type: 'msg', key, message });
+        }
+      }
+      return;
+    }
+
+    if (msg.type === 'typing') {
+      const to = msg.to === 'general' ? 'general' : String(msg.to || '').slice(0, 64);
+      const payload = { type: 'typing', from: user.id, name: user.name, to, isTyping: !!msg.isTyping };
+      if (to === 'general') broadcast(payload, ws);
+      else for (const [peerWs, peer] of sockets.entries()) if (peer.id === to) send(peerWs, payload);
+      return;
+    }
+
+    if (msg.type === 'read') {
+      const to = msg.to === 'general' ? 'general' : String(msg.to || '').slice(0, 64);
+      const key = to === 'general' ? 'general' : dialogKey(user.id, to);
+      broadcast({ type: 'read', key, by: user.id, upTo: Number(msg.upTo) || Date.now() }, ws);
+      return;
+    }
+
+    if (msg.type === 'react') {
+      const key = String(msg.key || '').slice(0, 200);
+      const arr = state.messages[key];
+      if (!arr) return;
+      const m = arr.find(x => x.id === msg.id);
+      if (!m) return;
+      const emoji = String(msg.emoji || 'рџ‘Ќ').slice(0, 4);
+      if (!m.reactions[emoji]) m.reactions[emoji] = [];
+      const i = m.reactions[emoji].indexOf(user.id);
+      if (i >= 0) m.reactions[emoji].splice(i, 1);
+      else {
+        // one reaction per user
+        for (const k of Object.keys(m.reactions)) {
+          const idx = m.reactions[k].indexOf(user.id);
+          if (idx >= 0) m.reactions[k].splice(idx, 1);
+        }
+        m.reactions[emoji].push(user.id);
+      }
+      save();
+      broadcast({ type: 'update', key, message: m });
+      return;
+    }
+
+    if (msg.type === 'delete') {
+      const key = String(msg.key || '').slice(0, 200);
+      const arr = state.messages[key];
+      if (!arr) return;
+      const idx = arr.findIndex(x => x.id === msg.id);
+      if (idx < 0) return;
+      if (arr[idx].from !== user.id) return;
+      arr.splice(idx, 1);
+      save();
+      broadcast({ type: 'deleted', key, id: msg.id });
+      return;
+    }
+
+    if (msg.type === 'ping') send(ws, { type: 'pong', ts: Date.now() });
+
+    if (msg.type.indexOf('call-') === 0) {
+      const to = String(msg.to || '').slice(0, 64);
+      if (!to) return;
+      const payload = Object.assign({}, msg, { from: user.id, fromName: user.name, fromInitials: user.initials, fromColor: user.color });
+      let delivered = false;
+      for (const [peerWs, peer] of sockets.entries()) {
+        if (peer.id === to) { send(peerWs, payload); delivered = true; }
+      }
+      if (!delivered && (msg.type === 'call-offer' || msg.type === 'call-answer')) {
+        send(ws, { type: 'call-unavailable', to });
+      }
+      return;
+    }
+  });
+
+  ws.on('close', () => {
+    const user = sockets.get(ws);
+    sockets.delete(ws);
+    if (user) {
+      state.users[user.id] = { ...state.users[user.id], lastSeen: Date.now() };
+      save();
+      pushPresence();
+      broadcast({ type: 'system', text: user.name + ' РѕС‚РєР»СЋС‡РёР»СЃСЏ', userId: user.id });
+    }
+  });
+});
+
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    try { ws.ping(); } catch {}
+  }
+}, 30000);
+
+server.listen(PORT, process.env.HOST || '0.0.0.0', () => {
+  console.log('ALI PRO server on http://127.0.0.1:' + PORT);
+  console.log('static:', ROOT);
+});
+

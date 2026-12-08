@@ -1,0 +1,13 @@
+{
+  "name": "ali-pro-live",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ALI PRO live messenger prototype with realtime backend",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
