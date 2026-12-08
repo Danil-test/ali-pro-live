@@ -3,10 +3,21 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
+const { Pool } = require('pg');
 
 const ROOT = path.join(__dirname, 'public');
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
 const PORT = process.env.PORT || 8000;
+
+const pool = process.env.DATABASE_URL
+  ? new Pool({
+      connectionString: process.env.DATABASE_URL,
+      ssl: { rejectUnauthorized: false },
+      max: 5,
+      idleTimeoutMillis: 30000
+    })
+  : null;
+let dbReady = false;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -41,13 +52,42 @@ try {
 let saveTimer = null;
 function save() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
+  saveTimer = setTimeout(async () => {
+    const payload = JSON.stringify({ messages: state.messages, users: state.users });
     try {
-      fs.writeFileSync(DATA_FILE, JSON.stringify({ messages: state.messages, users: state.users }));
+      fs.writeFileSync(DATA_FILE, payload);
     } catch (e) {
-      console.log('save failed', e.message);
+      console.log('save file failed', e.message);
+    }
+    if (pool) {
+      try {
+        await pool.query(
+          'insert into ali_state (id, data, updated_at) values (1, $1::jsonb, now()) ' +
+          'on conflict (id) do update set data = excluded.data, updated_at = now()',
+          [payload]
+        );
+      } catch (e) {
+        console.log('save db failed', e.message);
+      }
     }
   }, 400);
+}
+
+async function initStorage() {
+  if (!pool) return;
+  try {
+    await pool.query('create table if not exists ali_state (id integer primary key, data jsonb not null, updated_at timestamptz not null default now())');
+    const r = await pool.query('select data from ali_state where id = 1');
+    if (r.rows.length && r.rows[0].data) {
+      const saved = r.rows[0].data;
+      if (saved.messages) state.messages = saved.messages;
+      if (saved.users) state.users = saved.users;
+      console.log('state loaded from postgres', Object.keys(state.users).length, 'users');
+    }
+    dbReady = true;
+  } catch (e) {
+    console.log('postgres init failed', e.message);
+  }
 }
 
 const server = http.createServer((req, res) => {
@@ -305,8 +345,11 @@ setInterval(() => {
   }
 }, 30000);
 
-server.listen(PORT, process.env.HOST || '0.0.0.0', () => {
-  console.log('ALI PRO server on http://127.0.0.1:' + PORT);
-  console.log('static:', ROOT);
+initStorage().then(() => {
+  server.listen(PORT, process.env.HOST || '0.0.0.0', () => {
+    console.log('ALI PRO server on http://0.0.0.0:' + PORT);
+    console.log('static:', ROOT);
+    console.log('storage:', pool ? 'postgres' : 'file');
+  });
 });
 
