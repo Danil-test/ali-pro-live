@@ -147,10 +147,11 @@ function cleanName(value, fallback) {
 function safeFile(input) {
   if (!input || typeof input !== 'object' || typeof input.data !== 'string') return null;
   if (input.data.length > 2600000) return null;
-  if (!/^data:[a-z0-9.+-]+\/[a-z0-9.+-]+(;[a-z0-9=.+-]+)*;base64,[a-z0-9+/=\s]+$/i.test(input.data)) return null;
+  const match = /^data:((?:image|audio)\/[a-z0-9.+-]+)(?:;[a-z0-9=.+-]+)*;base64,[a-z0-9+/=\s]+$/i.exec(input.data);
+  if (!match) return null;
   return {
     name: String(input.name || 'file').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 120) || 'file',
-    mime: String(input.mime || '').replace(/[^a-z0-9.+/-]/gi, '').slice(0, 80),
+    mime: match[1].toLowerCase().slice(0, 80),
     data: input.data
   };
 }
@@ -162,6 +163,23 @@ function send(ws, obj) {
 function broadcast(obj, except) {
   for (const ws of sockets.keys()) {
     if (ws !== except) send(ws, obj);
+  }
+}
+function dialogMembers(key) {
+  if (key === 'general') return null;
+  if (typeof key !== 'string' || !key.startsWith('dm:')) return [];
+  const ids = key.slice(3).split(':');
+  return ids.length === 2 && ids[0] && ids[1] ? ids : [];
+}
+function inDialog(key, userId) {
+  const members = dialogMembers(key);
+  return members === null || members.includes(userId);
+}
+function sendToDialog(key, obj, except) {
+  const members = dialogMembers(key);
+  for (const [peerWs, peer] of sockets.entries()) {
+    if (peerWs === except) continue;
+    if (members === null || members.includes(peer.id)) send(peerWs, obj);
   }
 }
 function presence() {
@@ -284,7 +302,8 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'typing') {
-      const to = msg.to === 'general' ? 'general' : String(msg.to || '').slice(0, 64);
+      const to = msg.to === 'general' ? 'general' : cleanId(msg.to);
+      if (!to) return;
       const payload = { type: 'typing', from: user.id, name: user.name, to, isTyping: !!msg.isTyping };
       if (to === 'general') broadcast(payload, ws);
       else for (const [peerWs, peer] of sockets.entries()) if (peer.id === to) send(peerWs, payload);
@@ -292,14 +311,16 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'read') {
-      const to = msg.to === 'general' ? 'general' : String(msg.to || '').slice(0, 64);
+      const to = msg.to === 'general' ? 'general' : cleanId(msg.to);
+      if (!to) return;
       const key = to === 'general' ? 'general' : dialogKey(user.id, to);
-      broadcast({ type: 'read', key, by: user.id, upTo: Number(msg.upTo) || Date.now() }, ws);
+      sendToDialog(key, { type: 'read', key, by: user.id, upTo: Number(msg.upTo) || Date.now() }, ws);
       return;
     }
 
     if (msg.type === 'react') {
       const key = String(msg.key || '').slice(0, 200);
+      if (!inDialog(key, user.id)) return;
       const arr = state.messages[key];
       if (!arr) return;
       const m = arr.find(x => x.id === msg.id);
@@ -317,12 +338,13 @@ wss.on('connection', (ws) => {
         m.reactions[emoji].push(user.id);
       }
       save();
-      broadcast({ type: 'update', key, message: m });
+      sendToDialog(key, { type: 'update', key, message: m });
       return;
     }
 
     if (msg.type === 'delete') {
       const key = String(msg.key || '').slice(0, 200);
+      if (!inDialog(key, user.id)) return;
       const arr = state.messages[key];
       if (!arr) return;
       const idx = arr.findIndex(x => x.id === msg.id);
@@ -330,14 +352,14 @@ wss.on('connection', (ws) => {
       if (arr[idx].from !== user.id) return;
       arr.splice(idx, 1);
       save();
-      broadcast({ type: 'deleted', key, id: msg.id });
+      sendToDialog(key, { type: 'deleted', key, id: msg.id });
       return;
     }
 
     if (msg.type === 'ping') send(ws, { type: 'pong', ts: Date.now() });
 
     if (msg.type.indexOf('call-') === 0) {
-      const to = String(msg.to || '').slice(0, 64);
+      const to = cleanId(msg.to);
       if (!to) return;
       const payload = Object.assign({}, msg, { from: user.id, fromName: user.name, fromInitials: user.initials, fromColor: user.color });
       let delivered = false;
