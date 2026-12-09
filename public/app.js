@@ -438,30 +438,53 @@ const ava = (i, c, cls = '') => `<div class="ava ${cls}" style="--a:${c}">${esc(
 const meAva = () => ava(S.me?.initials || '?', S.me?.color || '#3d7dd6');
 
 const NAV = [
-  { id: 'profile', t: 'Моя страница', i: 'home' },
-  { id: 'feed', t: 'Новости', i: 'news' },
-  { id: 'messages', t: 'Мессенджер', i: 'msg' },
-  { id: 'friends', t: 'Друзья', i: 'users' },
-  { id: 'communities', t: 'Сообщества', i: 'globe' },
-  { id: 'photos', t: 'Фотографии', i: 'photo' },
-  { id: 'music', t: 'Музыка', i: 'music' },
-  { id: 'video', t: 'Видео', i: 'video' },
-  { id: 'games', t: 'Игры', i: 'game' },
-  { id: 'bookmarks', t: 'Закладки', i: 'bookmark' },
-  { id: 'files', t: 'Файлы', i: 'file' },
-  { id: 'settings', t: 'Настройки', i: 'gear' }
+  { id: 'profile', t: 'Моя страница', s: 'Профиль', i: 'home' },
+  { id: 'feed', t: 'Новости', s: 'Новости', i: 'news' },
+  { id: 'messages', t: 'Мессенджер', s: 'Чаты', i: 'msg' },
+  { id: 'friends', t: 'Друзья', s: 'Друзья', i: 'users' },
+  { id: 'communities', t: 'Сообщества', s: 'Группы', i: 'globe' },
+  { id: 'photos', t: 'Фотографии', s: 'Фото', i: 'photo' },
+  { id: 'music', t: 'Музыка', s: 'Музыка', i: 'music' },
+  { id: 'video', t: 'Видео', s: 'Видео', i: 'video' },
+  { id: 'games', t: 'Игры', s: 'Игры', i: 'game' },
+  { id: 'bookmarks', t: 'Закладки', s: 'Закладки', i: 'bookmark' },
+  { id: 'files', t: 'Файлы', s: 'Файлы', i: 'file' },
+  { id: 'settings', t: 'Настройки', s: 'Настройки', i: 'gear' }
 ];
+/* нижняя панель на телефоне: 5 рабочих кнопок + «Ещё» */
+const NAV_PRIMARY = ['feed', 'messages', 'friends', 'communities', 'photos'];
+const NAV_MORE = ['profile', 'music', 'video', 'games', 'bookmarks', 'files', 'settings'];
 
+function navButton(n) {
+  const unread = n.id === 'messages' ? totalUnread() : 0;
+  return `<button class="nav-item ${S.view === n.id ? 'active' : ''}" data-act="go" data-view="${n.id}">
+      ${ic(n.i)}<span class="nav-label"><span class="nav-full">${n.t}</span><span class="nav-short">${n.s || n.t}</span></span>
+      ${unread ? `<span class="nav-count">${unread}</span>` : ''}
+    </button>`;
+}
 function renderNav() {
   const nav = $('#nav');
-  nav.innerHTML = NAV.map(n => `
-    <button class="nav-item ${S.view === n.id ? 'active' : ''}" data-act="go" data-view="${n.id}">
-      ${ic(n.i)}<span>${n.t}</span>
-      ${n.id === 'messages' && totalUnread() ? `<span class="nav-count">${totalUnread()}</span>` : ''}
-    </button>`).join('') +
+  const primary = NAV.filter(n => NAV_PRIMARY.includes(n.id));
+  nav.innerHTML = primary.map(navButton).join('') +
     `<div class="nav-sep"></div>
-     <button class="nav-item" data-act="logout">${ic('logout')}<span>Выйти</span></button>`;
+     <button class="nav-item nav-side-logout" data-act="logout">${ic('logout')}<span>Выйти</span></button>
+     <button class="nav-item nav-more-btn ${(S.view === 'more' || NAV_MORE.includes(S.view)) ? 'active' : ''}" data-act="go" data-view="more" aria-label="Ещё разделы">${ic('dots')}<span class="nav-label">Ещё</span></button>`;
   injectIcons(nav);
+}
+function viewMore() {
+  const items = NAV.filter(n => NAV_MORE.includes(n.id));
+  return `<div class="stack">
+    <div class="card glass">
+      <h3 class="card-title">${ic('dots')} Все разделы</h3>
+      <div class="more-grid">
+        ${items.map(n => `<button class="more-tile ${S.view === n.id ? 'active' : ''}" data-act="go" data-view="${n.id}">
+            <span class="more-ic">${ic(n.i)}</span><span class="more-t">${n.t}</span></button>`).join('')}
+      </div>
+    </div>
+    <div class="card glass">
+      <button class="nav-item more-logout" data-act="logout">${ic('logout')}<span>Выйти из аккаунта</span></button>
+    </div>
+  </div>`;
 }
 
 function totalUnread() { return Object.values(S.unread).reduce((a, b) => a + b, 0); }
@@ -515,8 +538,16 @@ function doLogin() {
 function render() {
   renderNav();
   const v = VIEWS[S.view] || viewFeed;
-  $('#view').innerHTML = v();
-  injectIcons($('#view'));
+  const view = $('#view');
+  const changed = view.dataset.view !== S.view;
+  view.dataset.view = S.view;
+  view.innerHTML = v();
+  if (changed) {
+    view.classList.remove('view-in');
+    void view.offsetWidth;
+    view.classList.add('view-in');
+  }
+  injectIcons(view);
   renderRight();
   updateBadges();
   if (S.view === 'messages') { renderMessagesOnly(); scrollChat(); }
@@ -982,7 +1013,8 @@ function viewSettings() {
 const VIEWS = {
   feed: viewFeed, profile: viewProfile, messages: viewMessages, friends: viewFriends,
   communities: viewCommunities, photos: viewPhotos, music: viewMusic, video: viewVideo,
-  games: viewGames, bookmarks: viewBookmarks, files: viewFiles, settings: viewSettings
+  games: viewGames, bookmarks: viewBookmarks, files: viewFiles, settings: viewSettings,
+  more: viewMore
 };
 
 /* right column */
@@ -1713,9 +1745,23 @@ function init() {
   renderAll();
   injectIcons(document);
   if (!S.me) ensureMe(); else connect();
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  /* Service worker is unavailable in file:// (APK local mode) — never let it break startup. */
+  try {
+    if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
+  } catch (e) { console.warn('sw', e); }
 }
-init();
+try {
+  init();
+} catch (err) {
+  console.error('init failed', err);
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;padding:28px;background:#06070a;color:#e8eefc;font:14px/1.5 system-ui,sans-serif;white-space:pre-wrap;text-align:center';
+  box.textContent = 'ALI PRO не смог запуститься.\n\n' + (err && err.message ? err.message : String(err)) +
+    '\n\nОбновите «Android System WebView» и откройте приложение снова.';
+  document.body.appendChild(box);
+}
 
 /* ================= REAL WEBRTC CALLS ================= */
 const ICE_SERVERS = [
