@@ -76,10 +76,16 @@ const fmtDay = (ts) => {
 };
 const money = (n) => new Intl.NumberFormat('ru-RU').format(n);
 
+/* Some WebViews block localStorage on file:// — keep an in-memory mirror so the app still works. */
+const MEM = {};
 function store(key, def) {
-  try { const v = localStorage.getItem(key); return v == null ? def : JSON.parse(v); } catch { return def; }
+  try { const v = localStorage.getItem(key); if (v != null) return JSON.parse(v); } catch (e) {}
+  return Object.prototype.hasOwnProperty.call(MEM, key) ? MEM[key] : def;
 }
-function save(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) { console.warn('storage', e); } }
+function save(key, val) {
+  MEM[key] = val;
+  try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) { console.warn('storage', e); }
+}
 function toast(text) {
   const t = $('#toast');
   t.querySelector('.glass').textContent = text;
@@ -1696,7 +1702,10 @@ document.addEventListener('click', (e) => {
     }
     case 'reconnect': connect(); toast('Переподключение…'); break;
     case 'clear-data':
-      ['ali.posts', 'ali.bookmarks', 'ali.hidden', 'ali.uploaded', 'ali.settings', 'ali.profile', 'ali.theme', 'ali.accent', 'ali.files', 'ali.communities', 'ali.cleared'].forEach(k => localStorage.removeItem(k));
+      ['ali.posts', 'ali.bookmarks', 'ali.hidden', 'ali.uploaded', 'ali.settings', 'ali.profile', 'ali.theme', 'ali.accent', 'ali.files', 'ali.communities', 'ali.cleared'].forEach(k => {
+        delete MEM[k];
+        try { localStorage.removeItem(k); } catch (e) {}
+      });
       toast('Локальные данные очищены'); setTimeout(() => location.reload(), 700); break;
 
     case 'close-modal': closeModal(true); break;
