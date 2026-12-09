@@ -484,6 +484,10 @@ function ensureMe() {
     <div class="field"><label>Ваше имя</label><input class="input" id="login-name" maxlength="24" placeholder="Например, Даня" autocomplete="nickname"></div>
     <div class="field"><label>Цвет аватара</label><div class="colors" id="login-colors"></div></div>
     <div class="actions"><button class="btn primary" data-act="login">Продолжить</button></div>
+    <p class="sub" style="text-align:center;margin-top:14px">
+      <a href="/ali-pro.apk" style="color:var(--accent)">Скачать приложение для Android</a><br>
+      <span style="opacity:.7">iPhone: откройте сайт в Safari → «Поделиться» → «На экран Домой»</span>
+    </p>
   `, (root) => {
     const colors = $('#login-colors', root);
     colors.innerHTML = COLORS.map((c, i) => `<div class="swatch ${i === 0 ? 'sel' : ''}" data-color="${c}" style="background:${c}"></div>`).join('');
@@ -966,6 +970,12 @@ function viewSettings() {
         <button class="btn sm" data-act="profile-edit">Изменить</button></div>
       <div class="row"><div class="row-body"><div class="row-title">Локальные данные</div><div class="row-sub">Посты, закладки, настройки</div></div>
         <button class="btn sm danger" data-act="clear-data">Очистить</button></div>
+    </div>
+    <div class="card glass">
+      <h3 class="card-title">${ic('globe')} Приложение</h3>
+      <div class="row"><div class="row-body"><div class="row-title">Android</div><div class="row-sub">Установочный файл APK</div></div>
+        <a class="btn sm" href="/ali-pro.apk" download>Скачать</a></div>
+      <div class="row"><div class="row-body"><div class="row-title">iPhone</div><div class="row-sub">Safari → «Поделиться» → «На экран Домой»</div></div></div>
     </div>
   </div>`;
 }

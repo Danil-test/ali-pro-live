@@ -100,6 +100,23 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify({ ok: true, users: Object.keys(state.users).length, messages: countMessages() }));
   }
 
+  if (urlPath === '/ali-pro.apk' || urlPath === '/downloads/ali-pro.apk') {
+    const apk = path.join(__dirname, 'downloads', 'ali-pro.apk');
+    return fs.readFile(apk, (err, data) => {
+      if (err) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('not found');
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.android.package-archive',
+        'Content-Length': data.length,
+        'Content-Disposition': 'attachment; filename="ALI-PRO.apk"',
+        'Cache-Control': 'no-cache'
+      });
+      res.end(data);
+    });
+  }
+
   if (urlPath === '/') urlPath = '/index.html';
   const filePath = path.resolve(ROOT, '.' + urlPath);
   if (filePath !== ROOT && !filePath.startsWith(ROOT + path.sep)) { res.writeHead(403); return res.end('forbidden'); }
