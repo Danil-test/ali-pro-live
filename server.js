@@ -101,8 +101,12 @@ const server = http.createServer((req, res) => {
   }
 
   if (urlPath === '/') urlPath = '/index.html';
-  const filePath = path.join(ROOT, urlPath);
-  if (!filePath.startsWith(ROOT)) { res.writeHead(403); return res.end('forbidden'); }
+  const filePath = path.resolve(ROOT, '.' + urlPath);
+  if (filePath !== ROOT && !filePath.startsWith(ROOT + path.sep)) { res.writeHead(403); return res.end('forbidden'); }
+  if (/\.(bak|map|log|tmp)$/i.test(filePath)) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('not found');
+  }
 
   fs.readFile(filePath, (err, data) => {
     if (err) {
@@ -113,13 +117,15 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, {
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Cache-Control': 'no-cache',
-      'Access-Control-Allow-Origin': '*'
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'"
     });
     res.end(data);
   });
 });
 
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 3 * 1024 * 1024 });
 
 const sockets = new Map(); // ws -> user
 const COLORS = ['#3d7dd6', '#2f6b63', '#8a5a68', '#7a6248', '#5d5478', '#4a5a78', '#3f6b57'];
@@ -129,6 +135,24 @@ function countMessages() {
 }
 function dialogKey(a, b) {
   return 'dm:' + [a, b].sort().join(':');
+}
+function cleanId(value) {
+  const id = String(value || '').trim();
+  return /^[A-Za-z0-9_-]{2,64}$/.test(id) ? id : '';
+}
+function cleanName(value, fallback) {
+  const name = String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 40);
+  return name || fallback;
+}
+function safeFile(input) {
+  if (!input || typeof input !== 'object' || typeof input.data !== 'string') return null;
+  if (input.data.length > 2600000) return null;
+  if (!/^data:[a-z0-9.+-]+\/[a-z0-9.+-]+(;[a-z0-9=.+-]+)*;base64,[a-z0-9+/=\s]+$/i.test(input.data)) return null;
+  return {
+    name: String(input.name || 'file').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 120) || 'file',
+    mime: String(input.mime || '').replace(/[^a-z0-9.+/-]/gi, '').slice(0, 80),
+    data: input.data
+  };
 }
 function send(ws, obj) {
   if (ws.readyState === 1) {
@@ -164,7 +188,9 @@ function pushPresence() {
 function dmMessagesFor(userId) {
   const out = {};
   for (const key of Object.keys(state.messages)) {
-    if (key === 'general' || key.includes(userId)) out[key] = state.messages[key];
+    if (!key.startsWith('dm:')) continue;
+    const ids = key.slice(3).split(':');
+    if (ids.length === 2 && ids.includes(userId)) out[key] = state.messages[key];
   }
   return out;
 }
@@ -179,9 +205,9 @@ wss.on('connection', (ws) => {
     if (!msg || typeof msg.type !== 'string') return;
 
     if (msg.type === 'hello') {
-      const id = String(msg.id || '').slice(0, 64) || crypto.randomUUID();
-      const name = String(msg.name || 'Р“РѕСЃС‚СЊ').slice(0, 40);
-      const initials = String(msg.initials || name.slice(0, 2)).slice(0, 3).toUpperCase();
+      const id = cleanId(msg.id) || crypto.randomUUID();
+      const name = cleanName(msg.name, 'Гость');
+      const initials = String(msg.initials || name.slice(0, 2)).replace(/[^\p{L}\p{N}]/gu, '').slice(0, 3).toUpperCase() || name.slice(0, 2).toUpperCase();
       const color = /^#[0-9a-f]{6}$/i.test(msg.color || '') ? msg.color : COLORS[Math.floor(Math.random() * COLORS.length)];
       const user = { id, name, initials, color };
       sockets.set(ws, user);
@@ -195,7 +221,7 @@ wss.on('connection', (ws) => {
         messages: dmMessagesFor(id)
       });
       pushPresence();
-      broadcast({ type: 'system', text: name + ' РїРѕРґРєР»СЋС‡РёР»СЃСЏ', userId: id }, ws);
+      broadcast({ type: 'system', text: name + ' подключился', userId: id }, ws);
       return;
     }
 
@@ -203,8 +229,8 @@ wss.on('connection', (ws) => {
     if (!user) return;
 
     if (msg.type === 'profile') {
-      user.name = String(msg.name || user.name).slice(0, 40);
-      user.initials = String(msg.initials || user.initials).slice(0, 3).toUpperCase();
+      user.name = cleanName(msg.name, user.name);
+      user.initials = String(msg.initials || user.initials).replace(/[^\p{L}\p{N}]/gu, '').slice(0, 3).toUpperCase() || user.initials;
       if (/^#[0-9a-f]{6}$/i.test(msg.color || '')) user.color = msg.color;
       state.users[user.id] = { name: user.name, initials: user.initials, color: user.color, lastSeen: Date.now() };
       save();
@@ -215,8 +241,9 @@ wss.on('connection', (ws) => {
 
     if (msg.type === 'msg') {
       const text = String(msg.text || '').slice(0, 4000);
-      const to = msg.to === 'general' ? 'general' : String(msg.to || '').slice(0, 64);
-      if (!to || (!text && !msg.file)) return;
+      const to = msg.to === 'general' ? 'general' : cleanId(msg.to);
+      const file = safeFile(msg.file);
+      if (!to || (!text && !file)) return;
       const key = to === 'general' ? 'general' : dialogKey(user.id, to);
       const message = {
         id: crypto.randomUUID(),
@@ -227,12 +254,11 @@ wss.on('connection', (ws) => {
         to,
         text,
         kind: msg.kind === 'audio' ? 'audio' : msg.kind === 'file' ? 'file' : 'text',
-        file: msg.file && msg.file.data ? {
-          name: String(msg.file.name || 'file').slice(0, 120),
-          mime: String(msg.file.mime || '').slice(0, 80),
-          data: String(msg.file.data).slice(0, 2_500_000)
+        file,
+        replyTo: msg.replyTo && typeof msg.replyTo === 'object' ? {
+          name: cleanName(msg.replyTo.name, ''),
+          text: String(msg.replyTo.text || '').slice(0, 200)
         } : null,
-        replyTo: msg.replyTo || null,
         reactions: {},
         ts: Date.now()
       };
@@ -278,7 +304,7 @@ wss.on('connection', (ws) => {
       if (!arr) return;
       const m = arr.find(x => x.id === msg.id);
       if (!m) return;
-      const emoji = String(msg.emoji || 'рџ‘Ќ').slice(0, 4);
+      const emoji = String(msg.emoji || '👍').replace(/[<>&"'\u0000-\u001f]/g, '').slice(0, 8) || '👍';
       if (!m.reactions[emoji]) m.reactions[emoji] = [];
       const i = m.reactions[emoji].indexOf(user.id);
       if (i >= 0) m.reactions[emoji].splice(i, 1);
@@ -332,7 +358,7 @@ wss.on('connection', (ws) => {
       state.users[user.id] = { ...state.users[user.id], lastSeen: Date.now() };
       save();
       pushPresence();
-      broadcast({ type: 'system', text: user.name + ' РѕС‚РєР»СЋС‡РёР»СЃСЏ', userId: user.id });
+      broadcast({ type: 'system', text: user.name + ' отключился', userId: user.id });
     }
   });
 });

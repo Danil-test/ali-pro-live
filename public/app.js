@@ -87,6 +87,39 @@ function toast(text) {
   clearTimeout(t._h);
   t._h = setTimeout(() => t.classList.remove('show'), 2300);
 }
+/* Clipboard works only in secure contexts; on file:// and http we fall back to execCommand. */
+function copyText(text) {
+  const value = String(text == null ? '' : text);
+  let settled = false;
+  const done = () => { if (!settled) { settled = true; toast('Скопировано'); } };
+  const fail = () => { if (!settled) { settled = true; toast('Не удалось скопировать'); } };
+  const fallback = () => {
+    if (settled) return;
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-1000px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, value.length);
+      const ok = document.execCommand('copy');
+      ta.remove();
+      ok ? done() : fail();
+    } catch (e) { fail(); }
+  };
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      navigator.clipboard.writeText(value).then(done).catch(fallback);
+    } catch (e) { fallback(); }
+    /* Some WebViews never resolve writeText without user activation. */
+    setTimeout(() => { if (!settled) fallback(); }, 1200);
+  } else {
+    fallback();
+  }
+}
 
 /* ---------- state ---------- */
 const COLORS = ['#3d7dd6', '#2f6b63', '#8a5a68', '#7a6248', '#5d5478', '#4a5a78', '#3f6b57'];
@@ -109,6 +142,8 @@ const S = {
   users: [],
   messages: {},
   reads: {},
+  cleared: store('ali.cleared', {}),
+  iceBuffer: {},
   typing: {},
   unread: {},
   notifications: [],
@@ -194,6 +229,16 @@ const STORIES = () => {
 /* ---------- server ---------- */
 function serverUrl() { return String(S.server || '').replace(/\/+$/, ''); }
 function wsUrl() { return serverUrl().replace(/^http/, 'ws') + '/ws'; }
+function inviteLink() {
+  const origin = location.origin;
+  if (origin && origin !== 'null' && /^https?:/.test(origin)) return origin;
+  return serverUrl();
+}
+function fileDataUrl(data, kind) {
+  const re = kind === 'audio' ? /^data:audio\/[a-z0-9.+-]+(;[a-z0-9=.+-]+)*;base64,[a-z0-9+/=\s]+$/i
+                              : /^data:image\/[a-z0-9.+-]+(;[a-z0-9=.+-]+)*;base64,[a-z0-9+/=\s]+$/i;
+  return typeof data === 'string' && re.test(data) ? data : '';
+}
 
 function setConn(on) {
   S.connected = on;
@@ -233,7 +278,11 @@ function wsSend(obj) {
 
 function dialogKey(a, b) { return 'dm:' + [a, b].sort().join(':'); }
 function keyFor(id) { return id === 'general' ? 'general' : dialogKey(S.me.id, id); }
-function msgsFor(id) { return S.messages[keyFor(id)] || []; }
+function msgsFor(id) {
+  const key = keyFor(id);
+  const cut = (S.cleared && S.cleared[key]) || 0;
+  return (S.messages[key] || []).filter(m => (m.ts || 0) > cut);
+}
 
 function handleServer(m) {
   switch (m.type) {
@@ -287,8 +336,9 @@ function handleServer(m) {
     }
     case 'typing': {
       if (m.from === S.me.id) return;
-      S.typing[m.from] = { on: m.isTyping, name: m.name, at: Date.now() };
-      if (S.view === 'messages' && keyFor(S.active).includes(m.from)) renderMessagesOnly();
+      S.typing[m.from] = { on: m.isTyping, name: m.name, to: m.to, at: Date.now() };
+      const inActive = S.active === 'general' ? m.to === 'general' : m.from === S.active;
+      if (S.view === 'messages' && inActive) renderMessagesOnly();
       break;
     }
     case 'read': {
@@ -302,6 +352,9 @@ function handleServer(m) {
       if (S.call && S.call.active) {
         wsSend({ type: 'call-busy', to: m.from });
       } else {
+        /* candidates can arrive before the offer: keep the buffered ones */
+        m.ice = (S.iceBuffer[m.from] || []).concat(m.ice || []);
+        delete S.iceBuffer[m.from];
         S.incomingCall = m;
         showIncomingCall(m);
       }
@@ -314,9 +367,9 @@ function handleServer(m) {
         }).catch(() => endCall(true));
       }
       break;
-    case 'call-ice':
+    case 'call-ice': {
+      const cand = new RTCIceCandidate(m.candidate);
       if (S.call && S.call.pc) {
-        const cand = new RTCIceCandidate(m.candidate);
         if (S.call.pc.remoteDescription && S.call.pc.remoteDescription.type) {
           S.call.pc.addIceCandidate(cand).catch(() => {});
         } else {
@@ -324,9 +377,14 @@ function handleServer(m) {
         }
       } else if (S.incomingCall && S.incomingCall.from === m.from) {
         S.incomingCall.ice = S.incomingCall.ice || [];
-        S.incomingCall.ice.push(new RTCIceCandidate(m.candidate));
+        S.incomingCall.ice.push(cand);
+      } else {
+        const buf = S.iceBuffer[m.from] = S.iceBuffer[m.from] || [];
+        buf.push(cand);
+        if (buf.length > 60) buf.shift();
       }
       break;
+    }
     case 'call-reject':
       toast('Звонок отклонён');
       endCall(true);
@@ -603,7 +661,8 @@ function recipient() {
 }
 function renderChatHead() {
   const r = recipient();
-  const typing = Object.values(S.typing).some(t => t.on && (S.active === 'general' || t.name));
+  const typing = Object.values(S.typing).some(t => t.on && Date.now() - t.at < 5000 &&
+    (S.active === 'general' ? t.to === 'general' : t.from === S.active));
   return `<div class="chat-head">
     <button class="chat-back" data-act="chat-back" aria-label="Назад">${ic('back')}</button>
     ${ava(r.i, r.c)}
@@ -625,18 +684,20 @@ function messageHTML(m) {
   if (m.file) {
     const isImg = (m.file.mime || '').startsWith('image/');
     const isAudio = (m.file.mime || '').startsWith('audio/');
-    if (isImg) body += `<img class="attach" src="${m.file.data}" alt="" data-act="photo-open" data-src="${m.file.data}">`;
-    if (isAudio) body += `<audio controls src="${m.file.data}"></audio>`;
-    if (!isImg && !isAudio) body += `<div class="file-line">${ic('file')}<div>${esc(m.file.name)}<small>${esc(m.file.mime || 'файл')}</small></div></div>`;
+    const imgData = isImg ? fileDataUrl(m.file.data, 'image') : '';
+    const audioData = isAudio ? fileDataUrl(m.file.data, 'audio') : '';
+    if (imgData) body += `<img class="attach" src="${imgData}" alt="" data-act="photo-open" data-src="${imgData}">`;
+    if (audioData) body += `<audio controls src="${audioData}"></audio>`;
+    if (!imgData && !audioData) body += `<div class="file-line">${ic('file')}<div>${esc(m.file.name)}<small>${esc(m.file.mime || 'файл')}</small></div></div>`;
   }
   if (m.text) body += esc(m.text);
-  const reactions = Object.entries(m.reactions || {}).filter(([, v]) => v.length).map(([e, v]) => `<span class="reaction" data-act="react" data-id="${m.id}" data-emoji="${e}">${e} ${v.length}</span>`).join('');
-  return `<div class="msgrow ${mine ? 'out' : 'in'} ${m.tempId ? 'pending' : ''}" data-mid="${m.id}">
+  const reactions = Object.entries(m.reactions || {}).filter(([, v]) => v.length).map(([e, v]) => `<span class="reaction" data-act="react" data-id="${esc(m.id)}" data-emoji="${esc(e)}">${esc(e)} ${v.length}</span>`).join('');
+  return `<div class="msgrow ${mine ? 'out' : 'in'} ${m.tempId ? 'pending' : ''}" data-mid="${esc(m.id)}">
     <div class="msg">${!mine && S.active === 'general' ? `<div class="who" style="color:${esc(m.fromColor || '#6aa6f5')}">${esc(m.fromName)}</div>` : ''}${reply}${body}
       <div class="msg-time">${time}${mine ? `<span class="tick">${read ? '✓✓' : '✓'}</span>` : ''}</div>
       ${reactions ? `<div class="reactions">${reactions}</div>` : ''}
     </div>
-    <button class="msg-more" data-act="msg-more" data-id="${m.id}" aria-label="Действия">${ic('dots')}</button>
+    <button class="msg-more" data-act="msg-more" data-id="${esc(m.id)}" aria-label="Действия">${ic('dots')}</button>
   </div>`;
 }
 function renderMessagesOnly() {
@@ -650,7 +711,8 @@ function renderMessagesOnly() {
     if (d !== lastDay) { rows.push(`<div class="day">${d}</div>`); lastDay = d; }
     rows.push(messageHTML(m));
   });
-  const typingOn = Object.values(S.typing).some(t => t.on && Date.now() - t.at < 4000);
+  const typingOn = Object.values(S.typing).some(t => t.on && Date.now() - t.at < 5000 &&
+    (S.active === 'general' ? t.to === 'general' : t.from === S.active));
   if (!list.length) rows.push(`<div class="system">Сообщений пока нет. Напишите первым.</div>`);
   if (typingOn) rows.push(`<div class="typing-row"><i></i><i></i><i></i></div>`);
   body.innerHTML = rows.join('');
@@ -1026,11 +1088,11 @@ function openMsgActions(id) {
   const mine = m.from === S.me?.id;
   openModal(`<h3>Сообщение</h3>
     <div class="msg-actions">
-      <div class="msg-action" data-act="msg-reply" data-id="${id}">${ic('reply')}Ответить</div>
-      <div class="msg-action" data-act="msg-react" data-id="${id}" data-emoji="👍">👍 Реакция</div>
-      <div class="msg-action" data-act="msg-copy" data-id="${id}">${ic('copy')}Копировать</div>
-      <div class="msg-action" data-act="msg-save" data-id="${id}">${ic('bookmark')}В закладки</div>
-      ${mine ? `<div class="msg-action" data-act="msg-delete" data-id="${id}">${ic('trash')}Удалить</div>` : ''}
+      <div class="msg-action" data-act="msg-reply" data-id="${esc(id)}">${ic('reply')}Ответить</div>
+      <div class="msg-action" data-act="msg-react" data-id="${esc(id)}" data-emoji="👍">👍 Реакция</div>
+      <div class="msg-action" data-act="msg-copy" data-id="${esc(id)}">${ic('copy')}Копировать</div>
+      <div class="msg-action" data-act="msg-save" data-id="${esc(id)}">${ic('bookmark')}В закладки</div>
+      ${mine ? `<div class="msg-action" data-act="msg-delete" data-id="${esc(id)}">${ic('trash')}Удалить</div>` : ''}
     </div>
     <div class="actions"><button class="btn" data-act="close-modal">Закрыть</button></div>`);
 }
@@ -1043,7 +1105,7 @@ function openChatInfo() {
   const r = recipient();
   openModal(`<div style="text-align:center;margin-bottom:14px">${ava(r.i, r.c, 'lg')}
     <h3 style="margin-top:10px">${esc(r.name)}</h3><p class="sub">${S.active === 'general' ? 'Общий чат со всеми участниками' : (r.online ? 'в сети' : 'был(а) недавно')}</p></div>
-    <div class="simple-row" data-act="chat-call">${ic('phone')}<div><div class="simple-t">Позвонить</div><div class="simple-s">Демонстрационный звонок</div></div></div>
+    <div class="simple-row" data-act="chat-call">${ic('phone')}<div><div class="simple-t">Позвонить</div><div class="simple-s">Аудиозвонок через WebRTC</div></div></div>
     <div class="row"><div class="row-body"><div class="row-title">Уведомления</div><div class="row-sub">Показывать сообщения</div></div><div class="switch ${S.settings.notify ? 'on' : ''}" data-act="setting-toggle" data-k="notify"></div></div>
     <div class="row"><div class="row-body"><div class="row-title">Очистить переписку</div><div class="row-sub">Только на этом устройстве</div></div><button class="btn sm danger" data-act="clear-chat">Очистить</button></div>
     <div class="actions"><button class="btn primary" data-act="close-modal">Готово</button></div>`);
@@ -1267,7 +1329,12 @@ async function toggleRecord() {
     rec.onstop = () => {
       stream.getTracks().forEach(t => t.stop());
       const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
-      if (blob.size > 1500000) { toast('Запись слишком длинная'); return; }
+      if (blob.size > 1500000) {
+        const b = $('#mic-btn'); if (b) b.classList.remove('on');
+        S.recorder = null;
+        toast('Запись слишком длинная');
+        return;
+      }
       const reader = new FileReader();
       reader.onload = () => sendMessage('', { name: 'voice.webm', mime: 'audio/webm', data: reader.result }, 'file');
       reader.readAsDataURL(blob);
@@ -1327,7 +1394,7 @@ function toggleBookmark(id) {
 }
 function copyPost(id) {
   const p = findPost(id); if (!p) return;
-  navigator.clipboard?.writeText(p.author + ': ' + p.text).then(() => toast('Скопировано')).catch(() => toast('Не удалось скопировать'));
+  copyText(p.author + ': ' + p.text);
 }
 function publishPost() {
   const ta = $('#composer'); const text = (ta?.value || '').trim();
@@ -1372,7 +1439,7 @@ function newDialogModal() {
   const u = realUsers();
   openModal(`<h3>Новый диалог</h3><p class="sub">Онлайн-участники</p>
     ${u.length ? u.map(x => `<div class="simple-row" data-act="dialog" data-id="${x.id}">${ava(x.initials, x.color, 'sm')}<div><div class="simple-t">${esc(x.name)}</div><div class="simple-s">${x.online ? 'в сети' : 'офлайн'}</div></div><span class="simple-val">${x.online ? '→' : ''}</span></div>`).join('') : `<div class="muted" style="font-size:13px">Никого нет. Скопируйте ссылку и отправьте другу.</div>`}
-    <div class="row" style="border:0;padding-top:14px"><div class="row-body"><div class="row-title">Ссылка для друга</div><div class="row-sub">${esc(location.origin || serverUrl())}</div></div><button class="btn sm" data-act="copy-invite">Копировать</button></div>
+    <div class="row" style="border:0;padding-top:14px"><div class="row-body"><div class="row-title">Ссылка для друга</div><div class="row-sub">${esc(inviteLink())}</div></div><button class="btn sm" data-act="copy-invite">Копировать</button></div>
     <div class="actions"><button class="btn primary" data-act="close-modal">Готово</button></div>`);
 }
 
@@ -1412,9 +1479,13 @@ document.addEventListener('click', (e) => {
     case 'accent':
       S.accent = el.dataset.c; save('ali.accent', S.accent); renderAll(); break;
     case 'logout':
+      try { endCall(true); } catch {}
       closeModal(true);
-      S.me = null; save('ali.me', null);
       try { S.ws && S.ws.close(); } catch {}
+      S.me = null; save('ali.me', null);
+      S.messages = {}; S.users = []; S.reads = {}; S.typing = {}; S.unread = {};
+      S.notifications = []; S.reply = {}; S.pending = {}; S.iceBuffer = {};
+      S.chatOpen = false; S.connecting = false; S.active = 'general'; S.connected = false;
       renderAll(); ensureMe(); break;
     case 'profile-menu': profileMenu(); break;
     case 'notifications': openNotifications(); break;
@@ -1489,7 +1560,7 @@ document.addEventListener('click', (e) => {
     case 'chat-info': openChatInfo(); break;
     case 'new-dialog': newDialogModal(); break;
     case 'copy-invite':
-      navigator.clipboard?.writeText(location.origin || serverUrl()).then(() => toast('Ссылка скопирована')).catch(() => toast('Не удалось скопировать'));
+      copyText(inviteLink());
       break;
     case 'msg-more': openMsgActions(id); break;
     case 'react': {
@@ -1504,12 +1575,14 @@ document.addEventListener('click', (e) => {
     }
     case 'reply-clear': S.reply[S.active] = null; renderMessagesOnly(); break;
     case 'msg-react': wsSend({ type: 'react', key: keyFor(S.active), id, emoji: el.dataset.emoji || '👍' }); closeModal(); break;
-    case 'msg-copy': navigator.clipboard?.writeText(msgTextById(id)).then(() => toast('Скопировано')).catch(() => toast('Не удалось')); closeModal(); break;
+    case 'msg-copy': copyText(msgTextById(id)); closeModal(); break;
     case 'msg-save': toast('Сообщение сохранено в закладки'); closeModal(); break;
     case 'msg-delete': wsSend({ type: 'delete', key: keyFor(S.active), id }); closeModal(); break;
     case 'clear-chat': {
-      wsSend({ type: 'read', to: S.active, upTo: Date.now() });
-      S.messages[keyFor(S.active)] = [];
+      const ck = keyFor(S.active);
+      S.cleared[ck] = Date.now();
+      save('ali.cleared', S.cleared);
+      S.messages[ck] = [];
       closeModal(true); renderMessagesOnly(); toast('Переписка очищена'); break;
     }
 
@@ -1581,7 +1654,7 @@ document.addEventListener('click', (e) => {
     }
     case 'reconnect': connect(); toast('Переподключение…'); break;
     case 'clear-data':
-      ['ali.posts', 'ali.bookmarks', 'ali.hidden', 'ali.uploaded', 'ali.settings', 'ali.profile', 'ali.theme', 'ali.accent', 'ali.files', 'ali.communities'].forEach(k => localStorage.removeItem(k));
+      ['ali.posts', 'ali.bookmarks', 'ali.hidden', 'ali.uploaded', 'ali.settings', 'ali.profile', 'ali.theme', 'ali.accent', 'ali.files', 'ali.communities', 'ali.cleared'].forEach(k => localStorage.removeItem(k));
       toast('Локальные данные очищены'); setTimeout(() => location.reload(), 700); break;
 
     case 'close-modal': closeModal(true); break;
@@ -1734,12 +1807,15 @@ function makePC() {
 }
 function flushCandidates() {
   if (!S.call || !S.call.pc) return;
-  const list = S.call.pending || [];
+  const extra = S.iceBuffer[S.call.peerId] || [];
+  delete S.iceBuffer[S.call.peerId];
+  const list = (S.call.pending || []).concat(extra);
   S.call.pending = [];
   list.forEach(c => S.call.pc.addIceCandidate(c).catch(() => {}));
 }
 function startCall(video) {
-  if (S.active === 'general') { toast('В общем чате звонки недоступны — откройте личный диалог'); return; }  if (!S.connected) { toast('Нет соединения с сервером'); return; }
+  if (S.active === 'general') { toast('В общем чате звонки недоступны — откройте личный диалог'); return; }
+  if (!S.connected) { toast('Нет соединения с сервером'); return; }
   if (S.call && S.call.active) { toast('Вы уже в звонке'); return; }
   const r = recipient();
   S.call = { active: true, isCaller: true, peerId: S.active, video: !!video, pending: [], muted: false, camOn: !!video, startedAt: 0 };
@@ -1772,6 +1848,8 @@ function acceptCall() {
   const m = S.incomingCall;
   if (!m) return;
   clearInterval(S.incomingRing);
+  clearTimeout(S.incomingTimeout);
+  S.incomingCall = null;
   const video = !!m.video;
   S.call = { active: true, isCaller: false, peerId: m.from, video, pending: [], muted: false, camOn: video, startedAt: 0 };
   showCallModal(video, m.fromName || 'Собеседник', m.fromInitials || '?', m.fromColor || '#3d7dd6', 'Соединение…');
@@ -1793,10 +1871,21 @@ function acceptCall() {
         flushCandidates();
         wsSend({ type: 'call-answer', to: S.call.peerId, sdp: pc.localDescription });
       });
-  }).catch(() => { toast('Нет доступа к микрофону'); declineCall(); });
+  }).catch(() => {
+    toast('Нет доступа к микрофону');
+    if (S.call) {
+      if (S.call.localStream) S.call.localStream.getTracks().forEach(t => t.stop());
+      if (S.call.pc) { try { S.call.pc.close(); } catch {} }
+      wsSend({ type: 'call-reject', to: S.call.peerId });
+    }
+    S.call = null;
+    clearInterval(S.callTimer);
+    closeModal(true);
+  });
 }
 function declineCall() {
   clearInterval(S.incomingRing);
+  clearTimeout(S.incomingTimeout);
   if (S.incomingCall) wsSend({ type: 'call-reject', to: S.incomingCall.from });
   S.incomingCall = null;
   closeModal(true);
@@ -1809,10 +1898,12 @@ function endCall(silent) {
     if (!silent) wsSend({ type: 'call-end', to: S.call.peerId });
     if (S.call.localStream) S.call.localStream.getTracks().forEach(t => t.stop());
     if (S.call.pc) { try { S.call.pc.close(); } catch {} }
+    delete S.iceBuffer[S.call.peerId];
   }
   S.call = null;
-  if (!silent) closeModal(true);
-  else closeModal(true);
+  S.incomingCall = null;
+  clearTimeout(S.incomingTimeout);
+  closeModal(true);
 }
 function toggleMute() {
   if (!S.call || !S.call.localStream) return;
