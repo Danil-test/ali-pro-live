@@ -1,4 +1,4 @@
-﻿const http = require('http');
+const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -18,6 +18,7 @@ const pool = process.env.DATABASE_URL
     })
   : null;
 let dbReady = false;
+if (pool) pool.on('error', (e) => console.error('postgres idle client error', e.message));
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -59,7 +60,8 @@ function save() {
     } catch (e) {
       console.log('save file failed', e.message);
     }
-    if (pool) {
+    // Until the saved state has been read, writing would replace it with an empty one.
+    if (pool && dbReady) {
       try {
         await pool.query(
           'insert into ali_state (id, data, updated_at) values (1, $1::jsonb, now()) ' +
@@ -73,7 +75,7 @@ function save() {
   }, 400);
 }
 
-async function initStorage() {
+async function initStorage(attempts = 3) {
   if (!pool) return;
   try {
     await pool.query('create table if not exists ali_state (id integer primary key, data jsonb not null, updated_at timestamptz not null default now())');
@@ -86,7 +88,12 @@ async function initStorage() {
     }
     dbReady = true;
   } catch (e) {
-    console.log('postgres init failed', e.message);
+    console.error('postgres init failed', e.message);
+    if (attempts > 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      return initStorage(attempts - 1);
+    }
+    console.error('postgres unavailable: messages are kept in the local file only until restart');
   }
 }
 
@@ -97,7 +104,7 @@ const server = http.createServer((req, res) => {
 
   if (urlPath === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ ok: true, users: Object.keys(state.users).length, messages: countMessages() }));
+    return res.end(JSON.stringify({ ok: true, users: Object.keys(state.users).length, messages: countMessages(), storage: storageStatus() }));
   }
 
   if (urlPath === '/ali-pro.apk' || urlPath === '/downloads/ali-pro.apk') {
@@ -147,6 +154,10 @@ const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 3 * 1024 * 10
 const sockets = new Map(); // ws -> user
 const COLORS = ['#3d7dd6', '#2f6b63', '#8a5a68', '#7a6248', '#5d5478', '#4a5a78', '#3f6b57'];
 
+function storageStatus() {
+  if (!pool) return 'file';
+  return dbReady ? 'postgres' : 'postgres-unavailable';
+}
 function countMessages() {
   return Object.values(state.messages).reduce((n, arr) => n + arr.length, 0);
 }
@@ -233,6 +244,8 @@ function dmMessagesFor(userId) {
 wss.on('connection', (ws) => {
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
+  // ws closes the connection itself; without a listener the error would stop the process.
+  ws.on('error', (e) => console.error('websocket error', e.code || e.message));
 
   ws.on('message', (raw) => {
     let msg;
@@ -414,7 +427,6 @@ initStorage().then(() => {
   server.listen(PORT, process.env.HOST || '0.0.0.0', () => {
     console.log('ALI PRO server on http://0.0.0.0:' + PORT);
     console.log('static:', ROOT);
-    console.log('storage:', pool ? 'postgres' : 'file');
+    console.log('storage:', storageStatus());
   });
 });
-
